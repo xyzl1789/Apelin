@@ -12,7 +12,7 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
     case logStream, crashList, crashOpen, crashSymbolicate
     case confirmLoaded, confirmLoadedAttach, confirmLoadedCancel, captureScreen, readUITree, uiAction
     case devicePasscodeState, devicePasscodeSave, devicePasscodeRemove
-    case agentOpen, agentPrompt, agentSteer, agentAbort, agentCompact, agentApprove, agentAttach, agentList, agentClose
+    case agentOpen, agentPrompt, agentSteer, agentAbort, agentCompact, agentApprove, agentUpdatePolicy, agentAttach, agentList, agentClose
     case agentRunCode, agentCredentialImport, agentAccountList, agentSkillList, agentAPIConfiguration
     case agentModelList, agentModelActivate, agentSignIn, agentSignInRespond, agentSignInCancel, agentSignOut
     case toolHostOpen, toolHostClose, toolHostCall
@@ -20,6 +20,7 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
     case gitSettings, gitAuthorSet, gitCredentialSet, gitCredentialRemove, gitRepositoryCreate, gitRepositoryFork
     case gitIssueCreate, gitIssueComment, gitWorkflowList, gitWorkflowRun, gitWorkflowRunList, gitSquash
     case gitRemoteList, gitRemoteSet, gitRemoteRemove, gitResetPreview, gitResetToRemote
+    case gitBranchList, gitBranchSwitch
     case distributionRepositoryList, distributionRepositoryCreate, distributionRepositoryLink
     case distributionRepositoryUnlink, distributionPublish, distributionRelease
     case feedbackSend, feedbackRead, feedbackEdit, feedbackStarState, feedbackStar
@@ -39,14 +40,15 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .logStream, .crashList, .crashOpen, .crashSymbolicate: .logs
         case .confirmLoaded, .confirmLoadedAttach, .confirmLoadedCancel, .captureScreen, .readUITree, .uiAction,
              .devicePasscodeState, .devicePasscodeSave, .devicePasscodeRemove: .diagnostics
-        case .agentOpen, .agentPrompt, .agentSteer, .agentAbort, .agentCompact, .agentApprove, .agentAttach, .agentList,
+        case .agentOpen, .agentPrompt, .agentSteer, .agentAbort, .agentCompact, .agentApprove, .agentUpdatePolicy, .agentAttach, .agentList,
              .agentClose, .agentRunCode, .agentCredentialImport, .agentAccountList, .agentSkillList, .agentAPIConfiguration,
              .agentModelList, .agentModelActivate, .agentSignIn, .agentSignInRespond, .agentSignInCancel, .agentSignOut: .agent
         case .toolHostOpen, .toolHostClose, .toolHostCall: .toolHost
         case .gitStatus, .gitDiff, .gitStage, .gitUnstage, .gitCommit, .gitInit, .gitClone, .gitCloneInto, .gitFetch,
              .gitPull, .gitPush, .gitSettings, .gitAuthorSet, .gitCredentialSet, .gitCredentialRemove, .gitRepositoryCreate,
              .gitRepositoryFork, .gitIssueCreate, .gitIssueComment, .gitWorkflowList, .gitWorkflowRun, .gitWorkflowRunList,
-             .gitSquash, .gitRemoteList, .gitRemoteSet, .gitRemoteRemove, .gitResetPreview, .gitResetToRemote: .git
+             .gitSquash, .gitRemoteList, .gitRemoteSet, .gitRemoteRemove, .gitResetPreview, .gitResetToRemote,
+             .gitBranchList, .gitBranchSwitch: .git
         case .transferExport, .transferInspect, .transferImport: .transfer
         case .distributionRepositoryList, .distributionRepositoryCreate, .distributionRepositoryLink,
              .distributionRepositoryUnlink, .distributionPublish, .distributionRelease, .feedbackSend, .feedbackRead,
@@ -108,6 +110,7 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .agentAbort: AgentAbortRequest.self
         case .agentCompact: AgentCompactRequest.self
         case .agentApprove: AgentApproveRequest.self
+        case .agentUpdatePolicy: AgentUpdatePolicyRequest.self
         case .agentAttach: AgentAttachRequest.self
         case .agentList: AgentListRequest.self
         case .agentClose: AgentCloseRequest.self
@@ -153,6 +156,8 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .gitRemoteRemove: GitRemoteRemoveRequest.self
         case .gitResetPreview: GitResetPreviewRequest.self
         case .gitResetToRemote: GitResetToRemoteRequest.self
+        case .gitBranchList: GitBranchListRequest.self
+        case .gitBranchSwitch: GitBranchSwitchRequest.self
         case .distributionRepositoryList: DistributionRepositoryListRequest.self
         case .distributionRepositoryCreate: DistributionRepositoryCreateRequest.self
         case .distributionRepositoryLink: DistributionRepositoryLinkRequest.self

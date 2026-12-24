@@ -136,7 +136,7 @@ struct ChatTranscript {
                 }
                 let files = Self.attachments(in: payload?["attachments"])
                 guard !files.isEmpty else { break }
-                add(ChatMessage(id: id, role: .assistant, text: "", attachments: files.compactMap(attachment)))
+                add(ChatMessage(id: id, role: .assistant, text: "", attachments: ComposerAttachment.merging(files, read: attachment)))
                 unanswered = id
             case "approvalRequested":
                 guard let approvalID = payload?["approvalID"]?.stringValue else { break }
@@ -147,6 +147,7 @@ struct ChatTranscript {
                 let callReason = payload?["toolCallID"]?.stringValue.flatMap { callReasons[$0] }
                 var request = ChatMessage(id: rowID, role: .approval(nil), text: title + "\n\n" + ApprovalCardText.detail(payload, title: title, callReason: callReason))
                 request.runsAsRoot = ApprovalCardText.isRoot(payload)
+                request.isScreenControl = payload?["detail"]?[ScreenConsent.detailKey] != nil
                 request.approvalSections = ApprovalCardText.sections(payload, title: title, callReason: callReason)
                 add(request)
             case "approvalResolved":
@@ -218,7 +219,7 @@ struct ChatTranscript {
     private static func userMessage(
         id: UUID, text: String, payload: JSONValue?, attachment: (AgentAttachment) -> ComposerAttachment?,
     ) -> ChatMessage {
-        ChatMessage(id: id, role: .user, text: text, attachments: attachments(in: payload?["attachments"]).compactMap(attachment))
+        ChatMessage(id: id, role: .user, text: text, attachments: ComposerAttachment.merging(attachments(in: payload?["attachments"]), read: attachment))
     }
 
     /// Reads an attachment array strictly (all valid or empty), avoiding JSON round-trip decoding.
@@ -227,7 +228,8 @@ struct ChatTranscript {
         let files = items.compactMap { item -> AgentAttachment? in
             guard let path = item["path"]?.stringValue, let name = item["name"]?.stringValue,
                   let mimeType = item["mimeType"]?.stringValue else { return nil }
-            return AgentAttachment(path: path, name: name, mimeType: mimeType)
+            guard let video = item["video"], video != .null else { return AgentAttachment(path: path, name: name, mimeType: mimeType) }
+            return (try? video.decode(AgentVideoPart.self)).map { AgentAttachment(path: path, name: name, mimeType: mimeType, video: $0) }
         }
         return files.count == items.count ? files : []
     }

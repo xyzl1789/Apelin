@@ -197,12 +197,35 @@ public struct AgentOpenResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Ties a video the user attached to the frames taken from it, which travel as attachments of their own (issue #121).
+public struct AgentVideoPart: Codable, Sendable, Hashable {
+    public static let maximumFrames = 8
+    /// Shared by the video file and its frames within one message.
+    public var id: String
+    public var name: String
+    public var duration: Double?
+    /// Where this frame sits in the video, in seconds; nil for the video file itself.
+    public var time: Double?
+
+    public init(id: String, name: String, duration: Double? = nil, time: Double? = nil) {
+        self.id = id; self.name = name; self.duration = duration; self.time = time
+    }
+
+    /// Leaves frames out across the whole video instead of cutting off one end.
+    public static func evenly<Item>(_ items: [Item], keeping count: Int) -> [Item] {
+        guard count > 0 else { return [] }
+        guard items.count > count else { return items }
+        return (0 ..< count).map { items[(2 * $0 + 1) * items.count / (2 * count)] }
+    }
+}
+
 public struct AgentInputAttachment: Codable, Sendable, Equatable {
     public var descriptor: DescriptorSlot
     public var name: String
     public var mimeType: String
-    public init(descriptor: DescriptorSlot, name: String, mimeType: String) {
-        self.descriptor = descriptor; self.name = name; self.mimeType = mimeType
+    public var video: AgentVideoPart?
+    public init(descriptor: DescriptorSlot, name: String, mimeType: String, video: AgentVideoPart? = nil) {
+        self.descriptor = descriptor; self.name = name; self.mimeType = mimeType; self.video = video
     }
 }
 
@@ -210,8 +233,9 @@ public struct AgentAttachment: Codable, Sendable, Hashable {
     public var path: String
     public var name: String
     public var mimeType: String
-    public init(path: String, name: String, mimeType: String) {
-        self.path = path; self.name = name; self.mimeType = mimeType
+    public var video: AgentVideoPart?
+    public init(path: String, name: String, mimeType: String, video: AgentVideoPart? = nil) {
+        self.path = path; self.name = name; self.mimeType = mimeType; self.video = video
     }
 }
 
@@ -241,6 +265,23 @@ public struct AgentPromptRequest: OperationRequest {
         self.model = model; self.reasoningEffort = reasoningEffort; self.serviceTier = serviceTier
         self.modelLimits = modelLimits; self.attachments = attachments; self.approvalMode = approvalMode
         self.asksBeforeScreen = asksBeforeScreen; self.fromSessionID = fromSessionID
+    }
+
+    /// Attachments one message carries, counting a video and its frames once.
+    public static let maximumAttachments = 8
+
+    /// How many attachments the user sees, given the `video` of every file sent.
+    public static func attachmentCount(_ videos: [AgentVideoPart?]) -> Int {
+        videos.count(where: { $0 == nil }) + Set(videos.compactMap { $0?.id }).count
+    }
+
+    public var isWithinAttachmentLimits: Bool {
+        let videos = (attachments ?? []).map(\.video)
+        guard videos.count <= WorkerChannel.maximumDescriptors, Self.attachmentCount(videos) <= Self.maximumAttachments else { return false }
+        return Dictionary(grouping: videos.compactMap(\.self), by: \.id).values.allSatisfy { parts in
+            let files = parts.count(where: { $0.time == nil })
+            return files <= 1 && parts.count - files <= AgentVideoPart.maximumFrames
+        }
     }
 }
 
@@ -299,6 +340,18 @@ public struct AgentApproveRequest: OperationRequest {
     }
 }
 
+public struct AgentUpdatePolicyRequest: OperationRequest {
+    public typealias Response = Acknowledged
+    public static let operation = AppOperation.agentUpdatePolicy
+    public var sessionID: String
+    public var approvalMode: ApprovalMode?
+    public var asksBeforeScreen: Bool?
+
+    public init(sessionID: String, approvalMode: ApprovalMode? = nil, asksBeforeScreen: Bool? = nil) {
+        self.sessionID = sessionID; self.approvalMode = approvalMode; self.asksBeforeScreen = asksBeforeScreen
+    }
+}
+
 public enum AgentAttachTag: TaskOperationTag { public static let operation = AppOperation.agentAttach }
 public typealias AgentAttachRequest = TaskAttach<AgentAttachTag>
 
@@ -338,9 +391,18 @@ public struct AgentSkill: Codable, Sendable, Equatable {
     public var body: String
     public var files: [String]
     public var location: String?
+    public var isEnabled: Bool?
 
-    public init(name: String, description: String, source: AgentSkillSource, body: String, files: [String] = [], location: String? = nil) {
-        self.name = name; self.description = description; self.source = source; self.body = body; self.files = files; self.location = location
+    public var isEnabledForChats: Bool {
+        isEnabled != false
+    }
+
+    public init(
+        name: String, description: String, source: AgentSkillSource, body: String,
+        files: [String] = [], location: String? = nil, isEnabled: Bool? = nil,
+    ) {
+        self.name = name; self.description = description; self.source = source; self.body = body
+        self.files = files; self.location = location; self.isEnabled = isEnabled
     }
 }
 
@@ -355,7 +417,11 @@ public struct AgentSkillProblem: Codable, Sendable, Equatable {
 public struct AgentSkillListRequest: OperationRequest {
     public typealias Response = AgentSkillListResponse
     public static let operation = AppOperation.agentSkillList
-    public init() {}
+    public var includeBodies: Bool?
+    public var name: String?
+    public init(includeBodies: Bool? = nil, name: String? = nil) {
+        self.includeBodies = includeBodies; self.name = name
+    }
 }
 
 public struct AgentSkillListResponse: Codable, Sendable, Equatable {
@@ -511,6 +577,10 @@ public extension ApelinService {
         _ = try await send(AgentApproveRequest(sessionID: sessionID, approvalID: approvalID, decision: decision, scope: scope, ownerVerified: ownerVerified))
     }
 
+    func agentUpdatePolicy(sessionID: String, approvalMode: ApprovalMode? = nil, asksBeforeScreen: Bool? = nil) async throws {
+        _ = try await send(AgentUpdatePolicyRequest(sessionID: sessionID, approvalMode: approvalMode, asksBeforeScreen: asksBeforeScreen))
+    }
+
     func agentAttach(_ request: AgentAttachRequest) async throws -> TaskEventBatch {
         try await send(request)
     }
@@ -523,7 +593,7 @@ public extension ApelinService {
         _ = try await send(AgentCloseRequest(sessionID: sessionID))
     }
 
-    func agentSkillList() async throws -> AgentSkillListResponse {
-        try await send(AgentSkillListRequest())
+    func agentSkillList(includeBodies: Bool? = nil, name: String? = nil) async throws -> AgentSkillListResponse {
+        try await send(AgentSkillListRequest(includeBodies: includeBodies, name: name))
     }
 }

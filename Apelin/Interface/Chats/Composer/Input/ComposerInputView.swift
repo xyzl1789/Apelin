@@ -26,6 +26,7 @@ class ComposerInputView: ComposerSectionView, UITextViewDelegate {
     @objc dynamic var onBeginEditing: (() -> Void)?
     @objc dynamic var onSubmit: (() -> Void)?
     @objc dynamic var onTextChanged: ((String) -> Void)?
+    @objc dynamic var onRecallLastMessage: (() -> Void)?
 
     @objc dynamic var hasAttachments = false {
         didSet {
@@ -53,7 +54,9 @@ class ComposerInputView: ComposerSectionView, UITextViewDelegate {
         textView.textContainer.lineFragmentPadding = .zero
         textView.clipsToBounds = false
         textView.onSubmit = { [weak self] in self?.onSubmit?() }
+        textView.onRecallLastMessage = { [weak self] in self?.onRecallLastMessage?() }
         textView.onImagePasted = { [weak self] in self?.onImport?(.image($0)) }
+        textView.onVideosPasted = { [weak self] in self?.onImport?(.drop($0)) }
         textView.onLargeTextPasted = { [weak self] in self?.onImport?(.text($0)) }
 
         let placeholder = String(localized: "Ask anything")
@@ -182,11 +185,24 @@ class ComposerInputView: ComposerSectionView, UITextViewDelegate {
 
     class TextEditorView: UITextView {
         @objc dynamic var onSubmit: () -> Void = {}
+        @objc dynamic var onRecallLastMessage: () -> Void = {}
         @objc dynamic var onImagePasted: (UIImage) -> Void = { _ in }
+        @objc dynamic var onVideosPasted: ([NSItemProvider]) -> Void = { _ in }
         @objc dynamic var onLargeTextPasted: (String) -> Void = { _ in }
 
         override var keyCommands: [UIKeyCommand]? {
-            [UIKeyModifierFlags.alternate, [], .command].map { UIKeyCommand(input: "\r", modifierFlags: $0, action: #selector(handleReturn(_:))) }
+            var commands = [UIKeyModifierFlags.alternate, [], .command].map {
+                UIKeyCommand(input: "\r", modifierFlags: $0, action: #selector(handleReturn(_:)))
+            }
+            if text?.isEmpty != false {
+                commands.append(UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(handleUpArrow)))
+            }
+            return commands
+        }
+
+        @objc private dynamic func handleUpArrow() {
+            guard text?.isEmpty != false else { return }
+            onRecallLastMessage()
         }
 
         override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
@@ -196,6 +212,11 @@ class ComposerInputView: ComposerSectionView, UITextViewDelegate {
         override func paste(_ sender: Any?) {
             if let image = UIPasteboard.general.image {
                 onImagePasted(image)
+                return
+            }
+            let videos = UIPasteboard.general.itemProviders.filter(ComposerAttachmentImport.isVideo)
+            guard videos.isEmpty else {
+                onVideosPasted(videos)
                 return
             }
             if ComposerBehavior.pasteLargeTextContentAsFile, let text = UIPasteboard.general.string, text.count > ComposerBehavior.longPasteThreshold {

@@ -50,6 +50,7 @@ actor AgentSession {
     private var runFailure: ApelinError.Reason?
 
     static let maximumTitleMisses = 3
+    static let maximumSkillProblemEvents = 3
     static let ownChangeTools: Set<AgentToolName> = [.memorySave, .memoryDelete, .skillSave, .skillRemove]
     static let maximumAttachmentBytes = 32 * 1024 * 1024
     private static let repositoryStatusWait: Double = 3
@@ -119,7 +120,7 @@ actor AgentSession {
         )
         let toolExtensions = ToolExtensionOffer.read(installRoot: configuration.installRoot, policy: configuration.toolExtensionPolicy)
         toolExtensions.logLeftOut()
-        let skills = SkillCatalog.load(userDirectory: configuration.dataRoot.skills)
+        let skills = SkillCatalog.loadMetadata(userDirectory: configuration.dataRoot.skills)
         let snapshot = PromptState.read(configuration, root: root, skills: skills.skills, toolExtensions: toolExtensions.extensions)
         let agent = Agent(options: AgentOptions(
             initialState: AgentInitialState(
@@ -156,8 +157,8 @@ actor AgentSession {
         self.toolExtensions = toolExtensions
         submitted = log.opened.userMessageIDs
         hasTitle = log.opened.hasTitle
-        for diagnostic in skills.diagnostics {
-            _ = try? await log.append(.error(message: "A skill has a problem. \(diagnostic)"))
+        for message in Self.skillProblemMessages(from: skills.diagnostics) {
+            _ = try? await log.append(.error(message: message))
         }
         unsubscribe = agent.subscribe { [weak self] event, _ in await self?.handle(event) }
         agent.betweenTurns = { [weak self] context, cancellation in await self?.compactIfAsked(context, cancellation: cancellation) ?? nil }
@@ -219,7 +220,18 @@ actor AgentSession {
     }
 
     private func currentState() -> PromptState {
-        PromptState.read(configuration, root: workspace, skills: SkillCatalog.load(userDirectory: configuration.dataRoot.skills).skills, toolExtensions: toolExtensions.extensions)
+        PromptState.read(configuration, root: workspace, skills: SkillCatalog.loadMetadata(userDirectory: configuration.dataRoot.skills).skills, toolExtensions: toolExtensions.extensions)
+    }
+
+    static func skillProblemMessages(from diagnostics: [SkillProblem], limit: Int = maximumSkillProblemEvents) -> [String] {
+        guard !diagnostics.isEmpty else { return [] }
+        var messages = diagnostics.prefix(limit).map { "A skill has a problem. \($0)" }
+        let remaining = diagnostics.count - limit
+        if remaining > 0 {
+            let noun = remaining == 1 ? "problem" : "problems"
+            messages.append("and \(remaining) more skill \(noun); check Settings ▸ Skills")
+        }
+        return messages
     }
 
     /// Refreshes extension tools only between runs and compactions so an active run keeps stable tools.
@@ -377,7 +389,7 @@ actor AgentSession {
     }
 
     /// Starts a run or queues a steering message if a run is already active; records the event before slower work.
-    func prompt(_ text: String, messageID: UUID? = nil, files: [(name: String, mimeType: String, data: Data)] = [], from sender: ConversationSender? = nil) async throws {
+    func prompt(_ text: String, messageID: UUID? = nil, files: [PromptFile] = [], from sender: ConversationSender? = nil) async throws {
         // Claim before the first suspension so concurrent retries with the same ID are deduplicated.
         if let messageID, !submitted.insert(messageID).inserted {
             return
@@ -385,7 +397,7 @@ actor AgentSession {
         let queues = messageID != nil && runTask != nil && !runEnding
         let attachments: [AgentAttachment]
         do {
-            attachments = try files.map { try saveAttachment(name: $0.name, mimeType: $0.mimeType, data: $0.data) }
+            attachments = try files.map { try saveAttachment(name: $0.name, mimeType: $0.mimeType, data: $0.data, video: $0.video) }
             if let messageID {
                 try await log.append(queues ? .userMessageQueued(id: messageID, text: text, attachments: attachments) : .userMessage(id: messageID, text: text, attachments: attachments))
             } else {
@@ -397,9 +409,10 @@ actor AgentSession {
             }
             throw error
         }
-        let images = files.filter { $0.mimeType.hasPrefix("image/") }.map { ImageContent(data: $0.data.base64EncodedString(), mimeType: $0.mimeType) }
+        let shown = PromptImages(files, limit: PromptImages.limit(for: agent.state.model))
+        let images = shown.images
         let paths = attachments.map { "\($0.name): \($0.path)" }.joined(separator: "\n")
-        let typed = paths.isEmpty ? text : text + "\n\nAttached files in the workspace:\n" + paths
+        let typed = paths.isEmpty ? text : text + "\n\nAttached files in the workspace:\n" + paths + (shown.note.map { "\n\n" + $0 } ?? "")
         if !queues {
             while let compaction {
                 await compaction.value
@@ -707,11 +720,11 @@ actor AgentSession {
         }
     }
 
-    private func saveAttachment(name: String, mimeType: String, data: Data) throws -> AgentAttachment {
+    private func saveAttachment(name: String, mimeType: String, data: Data, video: AgentVideoPart? = nil) throws -> AgentAttachment {
         guard data.count <= Self.maximumAttachmentBytes else { throw PathPolicyError.io("The attachment exceeds \(Self.maximumAttachmentBytes >> 20) MB.") }
         let path = "Attachments/" + UUID().uuidString.lowercased()
         try workspace.resolveForWrite(path).commit(data, exclusive: true)
-        return AgentAttachment(path: path, name: String(name.prefix(255)), mimeType: mimeType)
+        return AgentAttachment(path: path, name: String(name.prefix(255)), mimeType: mimeType, video: video)
     }
 
     private func dropQueued() async {

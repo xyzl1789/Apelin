@@ -80,6 +80,30 @@ final class OperationTableTests: XCTestCase {
         XCTAssertEqual(try String(decoding: JSONCoding.encode(UIActionResponse()), as: UTF8.self), "{}")
     }
 
+    func testVideoPartsCountOnceAndOldAttachmentsStillDecode() throws {
+        func prompt(_ videos: [AgentVideoPart?]) -> AgentPromptRequest {
+            AgentPromptRequest(sessionID: "s", text: "t", attachments: videos.enumerated().map { AgentInputAttachment(descriptor: DescriptorSlot(index: $0), name: "n", mimeType: "m", video: $1) })
+        }
+        func video(_ id: String, frames: Int, files: Int = 1) -> [AgentVideoPart?] {
+            Array(repeating: AgentVideoPart(id: id, name: "v"), count: files) + (0 ..< frames).map { AgentVideoPart(id: id, name: "v", time: Double($0)) }
+        }
+        XCTAssertTrue(prompt([]).isWithinAttachmentLimits)
+        XCTAssertTrue(prompt(Array(repeating: nil, count: 8)).isWithinAttachmentLimits)
+        XCTAssertFalse(prompt(Array(repeating: nil, count: 9)).isWithinAttachmentLimits)
+        XCTAssertTrue(prompt(video("a", frames: 8) + Array(repeating: nil, count: 7)).isWithinAttachmentLimits)
+        XCTAssertFalse(prompt(video("a", frames: 8) + Array(repeating: nil, count: 8)).isWithinAttachmentLimits)
+        XCTAssertFalse(prompt(video("a", frames: 9)).isWithinAttachmentLimits)
+        XCTAssertFalse(prompt(video("a", frames: 1, files: 2)).isWithinAttachmentLimits)
+        XCTAssertTrue(prompt((0 ..< 8).flatMap { video("\($0)", frames: 7) }).isWithinAttachmentLimits)
+        XCTAssertFalse(prompt((0 ..< 8).flatMap { video("\($0)", frames: 8) }).isWithinAttachmentLimits)
+
+        let old = try JSONDecoder().decode(AgentAttachment.self, from: Data(#"{"path":"p","name":"n","mimeType":"m"}"#.utf8))
+        XCTAssertEqual(old, AgentAttachment(path: "p", name: "n", mimeType: "m"))
+        XCTAssertFalse(try String(decoding: JSONEncoder().encode(old), as: UTF8.self).contains("video"))
+        let sent = prompt(video("a", frames: 1))
+        XCTAssertEqual(try WireRequest(sent).decode(AgentPromptRequest.self).attachments, sent.attachments)
+    }
+
     func testApprovalModeScreenConsentAndEnvelopeRoundTrip() throws {
         for (raw, mode, asks) in [("relaxed", ApprovalMode.relaxed, false), ("confirm", .confirm, true), ("full", .full, false)] {
             XCTAssertEqual(ApprovalMode(rawValue: raw), mode)
@@ -101,6 +125,13 @@ final class OperationTableTests: XCTestCase {
         XCTAssertNil(mobile.asRoot)
         XCTAssertEqual(try WireRequest(AgentApproveRequest(sessionID: "s", approvalID: "a", decision: .approve, ownerVerified: true)).decode(AgentApproveRequest.self).ownerVerified, true)
         XCTAssertNil(try JSONCoding.decode(AgentApproveRequest.self, from: Data(#"{"sessionID":"s","approvalID":"a","decision":"approve"}"#.utf8)).ownerVerified)
+        let pol = try WireRequest(AgentUpdatePolicyRequest(sessionID: "s", approvalMode: .relaxed, asksBeforeScreen: false)).decode(AgentUpdatePolicyRequest.self)
+        XCTAssertEqual(pol.sessionID, "s"); XCTAssertEqual(pol.approvalMode, .relaxed); XCTAssertEqual(pol.asksBeforeScreen, false)
+        let skillReq = try WireRequest(AgentSkillListRequest(includeBodies: false, name: "demo")).decode(AgentSkillListRequest.self)
+        XCTAssertEqual(skillReq.includeBodies, false); XCTAssertEqual(skillReq.name, "demo")
+        let legacySkill = try JSONCoding.decode(AgentSkill.self, from: Data(#"{"name":"s","description":"d","source":"user","body":"b","files":[]}"#.utf8))
+        XCTAssertNil(legacySkill.isEnabled); XCTAssertTrue(legacySkill.isEnabledForChats)
+        XCTAssertFalse(AgentSkill(name: "s", description: "d", source: .user, body: "", isEnabled: false).isEnabledForChats)
         XCTAssertEqual(RunCodeApproval.rootCommandDetail, "rootCommand")
 
         let req = try WireRequest(BuildStartRequest(projectID: "p1", configuration: .release))
@@ -380,6 +411,24 @@ final class ProtocolDomainRuleTests: XCTestCase {
             let prompt = try JSONEncoder().encode(AgentPromptRequest(sessionID: "s", text: "hi", modelLimits: limits))
             XCTAssertEqual(try JSONDecoder().decode(AgentPromptRequest.self, from: prompt).modelLimits, limits)
         }
+    }
+
+    func testAgentModelLimitsImages() throws {
+        for limits in [AgentModelLimits(images: true), AgentModelLimits(images: false)] {
+            XCTAssertFalse(limits.isAutomatic)
+            XCTAssertEqual(limits.problems(), [])
+            XCTAssertEqual(limits.warnings(), [])
+            XCTAssertEqual(limits.sanitized, limits)
+            var broken = limits
+            broken.contextWindow = 10
+            XCTAssertEqual(broken.sanitized, limits)
+            XCTAssertEqual(try JSONDecoder().decode(AgentModelLimits.self, from: JSONEncoder().encode(limits)), limits)
+            let prompt = try JSONEncoder().encode(AgentPromptRequest(sessionID: "s", text: "hi", modelLimits: limits))
+            XCTAssertEqual(try JSONDecoder().decode(AgentPromptRequest.self, from: prompt).modelLimits, limits)
+        }
+        XCTAssertNil(try JSONDecoder().decode(AgentModelLimits.self, from: Data(#"{"contextWindow":20000,"reasoning":true}"#.utf8)).images)
+        XCTAssertFalse(try String(decoding: JSONEncoder().encode(AgentModelLimits(reasoning: true)), as: UTF8.self).contains("images"))
+        XCTAssertNil(try JSONDecoder().decode(AgentModelListResponse.self, from: Data(#"{"models":["a"]}"#.utf8)).reasoningEfforts)
     }
 
     func testAgentToolNames() throws {

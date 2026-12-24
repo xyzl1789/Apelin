@@ -35,7 +35,27 @@ func checkChatStore() async throws {
     try await check(mixedStore.load().unreadable.isEmpty)
     try JSONEncoder().encode(ChatRecord(summary: ChatSummary(id: broken, title: "Back", lastInteraction: Date()))).write(to: unreadableDir.appendingPathComponent(aside[0]))
     try await check(Set(mixedStore.load().records.map(\.summary.id)) == [record.summary.id, broken])
-    print("ok: chat store deletion, retry and unreadable-file quarantine")
+
+    // Issue #121: launch index defers inactive chats, preserves search preview/widget state, and recovers from corrupt index
+    let launchURL = root.appendingPathComponent("launch"), launchStore = ChatStore(folder: DataFolder(root: launchURL))
+    try fm.createDirectory(at: launchURL, withIntermediateDirectories: false)
+    let activeRec = makeRecord("Active", project: "Clock", events: [prompt(1, "Optimize startup latency"), textEvent(2, "message", "Caching projects and skills.")])
+    let idleRec = makeRecord("Idle", project: "Weather", events: [prompt(1, "Fix screen consent"), event(2, "finished", ["reason": .string("failed")])])
+    try await launchStore.save(activeRec, revision: 1)
+    try await launchStore.save(idleRec, revision: 1)
+    let launch1 = try await launchStore.loadForLaunch(selected: activeRec.summary.id)
+    check(launch1.records.count == 2 && launch1.deferredIDs == [idleRec.summary.id])
+    check(launch1.records.first { $0.summary.id == activeRec.summary.id }?.events.count == 2)
+    check(launch1.records.first { $0.summary.id == idleRec.summary.id }?.events.isEmpty == true)
+    check(launch1.indexEntries[idleRec.summary.id]?.previewText.contains("Fix screen consent") == true)
+    check(launch1.indexEntries[idleRec.summary.id]?.widgetFailed == true)
+    let hydrated = try await launchStore.loadRecord(idleRec.summary.id)
+    check(hydrated?.events.count == 2)
+    // Corrupt index.json falls back cleanly to decoding all chat files
+    try Data("{broken".utf8).write(to: launchURL.appendingPathComponent("Chats/index.json"))
+    let launch2 = try await launchStore.loadForLaunch(selected: activeRec.summary.id)
+    check(launch2.records.count == 2 && launch2.deferredIDs.isEmpty)
+    print("ok: chat store deletion, retry, launch index and unreadable-file quarantine")
 }
 
 func checkChatAdoption() {
@@ -235,6 +255,53 @@ func checkDroppedMessages() {
     check(intoFiles?.draft.text == "And test it" && intoFiles?.draft.attachments == [log, notes] && gone?.draft.text == "Build it\n\nAnd test it" && gone?.draft.attachments == [notes] && gone?.attachmentsLeftOut == 1)
     check(DroppedMessages.returning([first], from: events + [queued(5, first, "Build it", files: ["Attachments/notes"])], to: empty, attachment: read)?.draft.text == "Build it" && DroppedMessages.returning([UUID()], from: events, to: typed, attachment: read) == nil)
     print("ok: dropped queued messages return to composer")
+}
+
+func checkVideoAttachments() {
+    check(VideoFramePlan.times(duration: nil) == [0] && VideoFramePlan.times(duration: .infinity) == [0] && VideoFramePlan.times(duration: 0) == [0] && VideoFramePlan.times(duration: -3) == [0])
+    check(VideoFramePlan.times(duration: 0.1) == [0.05] && VideoFramePlan.times(duration: 2) == [0.25, 0.75, 1.25, 1.75] && VideoFramePlan.times(duration: 1e300).count == AgentVideoPart.maximumFrames)
+    let hour = VideoFramePlan.times(duration: 3600)
+    check(hour.count == 8 && hour.first == 225 && hour.last == 3375 && VideoFramePlan.tolerance(duration: 3600, count: 8) == 112.5 && VideoFramePlan.tolerance(duration: nil, count: 1) == nil)
+    check(AgentVideoPart.evenly(Array(0 ..< 8), keeping: 4) == [1, 3, 5, 7] && AgentVideoPart.evenly([1, 2], keeping: 5) == [1, 2] && AgentVideoPart.evenly([1, 2, 3], keeping: 1) == [2] && AgentVideoPart.evenly([1], keeping: 0).isEmpty)
+    check(VideoFramePlan.frameName(video: "My clip.mov", time: 63.46) == "My clip at 1m03.5s.jpg" && VideoFramePlan.timeText(59.96) == "1m00.0s" && VideoFramePlan.timeText(.nan) == "0m00.0s")
+    check(VideoFramePlan.frameName(video: String(repeating: "长", count: 300) + ".mp4", time: 4).utf8.count <= 255)
+    check(VideoFramePlan.isWorthExporting(estimatedBytes: 0, limit: 100) && VideoFramePlan.isWorthExporting(estimatedBytes: 110, limit: 100) && !VideoFramePlan.isWorthExporting(estimatedBytes: 111, limit: 100))
+
+    func video(_ name: String, frames: Int = 8, file: Bool = true) -> ComposerAttachment {
+        ComposerAttachment(name: name, data: Data((file ? name : "").utf8), video: ComposerVideo(duration: 8, frames: (0 ..< frames).map { .init(time: Double($0) + 0.5, data: Data([UInt8($0)])) }))
+    }
+    func sent(_ attachments: [ComposerAttachment]) -> (saved: [AgentAttachment], files: [String: ComposerAttachment]) {
+        var files: [String: ComposerAttachment] = [:]
+        let saved = ComposerAttachment.wireParts(of: attachments).enumerated().map { index, part in
+            files["Attachments/\(index)"] = part.file
+            return AgentAttachment(path: "Attachments/\(index)", name: part.file.name, mimeType: part.file.isImage ? "image/jpeg" : "video/mp4", video: part.video)
+        }
+        return (saved, files)
+    }
+    let notes = ComposerAttachment(name: "notes.md", data: Data("notes".utf8), text: "notes"), clip = video("clip.mov"), long = video("long.mov", frames: 3, file: false)
+    let mixed = [notes, clip, long, clip], wire = sent(mixed)
+    let fromWire: (AgentAttachment) -> ComposerAttachment? = { wire.files[$0.path] }
+    check(wire.saved.count == 1 + 9 + 3 + 9 && AgentPromptRequest.attachmentCount(wire.saved.map(\.video)) == 4)
+    check(ComposerAttachment.merging(wire.saved, read: fromWire) == mixed)
+    check(ComposerAttachment.merging(wire.saved) { $0.path == "Attachments/1" ? nil : fromWire($0) }[1].video?.frames.count == 8)
+
+    let events = [event(1, "prompt", ["id": .string(UUID().uuidString), "text": .string("Look"), "attachments": JSONValue.array(wire.saved.map { jsonValue(String(decoding: try! JSONEncoder().encode($0), as: UTF8.self)) })]), event(2, "finished")]
+    check(transcript(events, attachment: fromWire).messages.first { $0.role == .user }?.attachments == mixed)
+
+    let full = (0 ..< 8).map { video("\($0).mov") }, crowded = sent(full)
+    let request = AgentPromptRequest(sessionID: "s", text: "t", attachments: crowded.saved.enumerated().map { AgentInputAttachment(descriptor: DescriptorSlot(index: $0), name: $1.name, mimeType: $1.mimeType, video: $1.video) })
+    check(crowded.saved.count == 64 && request.isWithinAttachmentLimits && ComposerAttachment.merging(crowded.saved) { crowded.files[$0.path] }.allSatisfy { $0.video?.frames.count == 7 && !$0.data.isEmpty })
+
+    let old = try? JSONDecoder().decode(ComposerDraft.self, from: Data(#"{"id":"\#(UUID().uuidString)","text":"Hi","attachments":[{"id":"\#(UUID().uuidString)","name":"a.png","data":"AQ==","isImage":true}]}"#.utf8))
+    check(old?.attachments.first?.name == "a.png" && old?.attachments.first?.video == nil)
+    let draft = ComposerDraft(text: "Hi", attachments: [clip])
+    check((try? JSONDecoder().decode(ComposerDraft.self, from: JSONEncoder().encode(draft)))?.attachments == draft.attachments)
+
+    let id = UUID(), queued = [event(1, "queued", ["id": .string(id.uuidString), "text": .string("Look"), "attachments": events[0].payload!["attachments"]!])]
+    let back = DroppedMessages.returning([id], from: queued, to: ComposerDraft(), attachment: fromWire)
+    let lost = DroppedMessages.returning([id], from: queued, to: ComposerDraft()) { $0.video == nil ? nil : fromWire($0) }
+    check(back?.draft.attachments == mixed && back?.attachmentsLeftOut == 0 && lost?.draft.attachments == Array(mixed.dropFirst()) && lost?.attachmentsLeftOut == 1)
+    print("ok: video attachments travel as frames and come back as one")
 }
 
 func checkDeletedProjects() {

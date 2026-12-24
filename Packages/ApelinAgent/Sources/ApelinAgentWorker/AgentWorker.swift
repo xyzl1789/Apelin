@@ -54,9 +54,9 @@ public enum AgentWorker {
                     } catch let error as ProviderResolutionError { throw AgentWorker.signInError(error) }
                     await state.modelChoice.set(provider: provider, model: prompt.model, reasoningEffort: prompt.reasoningEffort, serviceTier: prompt.serviceTier, modelLimits: prompt.modelLimits)
                 }
-                guard (prompt.attachments?.count ?? 0) <= 8 else { throw ApelinError(.badRequest, "invalid attachment descriptor") }
+                guard prompt.isWithinAttachmentLimits else { throw ApelinError(.badRequest, "invalid attachment descriptor") }
                 let limit = AgentSession.maximumAttachmentBytes
-                let files = try (prompt.attachments ?? []).map { attachment -> (name: String, mimeType: String, data: Data) in
+                let files = try (prompt.attachments ?? []).map { attachment -> PromptFile in
                     guard request.descriptors.indices.contains(attachment.descriptor.index) else { throw ApelinError(.badRequest, "invalid attachment descriptor") }
                     let descriptor = request.descriptors[attachment.descriptor.index]
                     var info = stat()
@@ -67,7 +67,7 @@ public enum AgentWorker {
                     try handle.seek(toOffset: 0)
                     let data = try handle.read(upToCount: limit + 1) ?? Data()
                     guard data.count <= limit else { throw ApelinError(.badRequest, "attachment too large") }
-                    return (attachment.name, attachment.mimeType, data)
+                    return PromptFile(name: attachment.name, mimeType: attachment.mimeType, data: data, video: attachment.video)
                 }
                 let sender: ConversationSender? = if let from = prompt.fromSessionID {
                     await AgentWorker.sender(from, context: context)
@@ -81,12 +81,27 @@ public enum AgentWorker {
         case .agentAbort: await serveAcknowledged(AgentAbortRequest.self, request) { try await state.stop($0.sessionID) }
         case .agentCompact: await serveAcknowledged(AgentCompactRequest.self, request) { try await state.session($0.sessionID).compact() }
         case .agentApprove: await serveAcknowledged(AgentApproveRequest.self, request) { try await state.approve($0) }
+        case .agentUpdatePolicy:
+            await serveAcknowledged(AgentUpdatePolicyRequest.self, request) { update in
+                let session = try await state.session(update.sessionID)
+                if let mode = update.approvalMode {
+                    await session.setApprovalMode(mode)
+                }
+                if let asks = update.asksBeforeScreen {
+                    await session.setAsksBeforeScreen(asks)
+                }
+            }
         case .agentClose: await serveAcknowledged(AgentCloseRequest.self, request) { _ = try await state.session($0.sessionID); await state.close(.succeeded, message: "closed") }
         case .agentCredentialImport: await WorkerMain.serve(AgentCredentialImportRequest.self, request) { _ in await CredentialInbox(home: context.assignment.home).importAll(into: keychain) }
         case .agentAccountList: await WorkerMain.serve(AgentAccountListRequest.self, request) { _ in await accounts.list() }
         case .agentSkillList:
-            await WorkerMain.serve(AgentSkillListRequest.self, request) { _ in
-                SkillCatalog.listing(userDirectory: ApelinDataRoot(home: URL(fileURLWithPath: context.assignment.home, isDirectory: true)).skills)
+            await WorkerMain.serve(AgentSkillListRequest.self, request) { req in
+                SkillCatalog.listing(
+                    userDirectory: ApelinDataRoot(home: URL(fileURLWithPath: context.assignment.home, isDirectory: true)).skills,
+                    includeBodies: req.includeBodies ?? true,
+                    includeDisabled: true,
+                    named: req.name,
+                )
             }
         case .agentAPIConfiguration: await WorkerMain.serve(AgentAPIConfigurationRequest.self, request) { try await accounts.apiConfiguration(for: $0.provider) }
         case .agentModelList: await WorkerMain.serve(AgentModelListRequest.self, request) { try await accounts.models(for: $0.provider, limitsFor: $0.limitsFor ?? []) }
